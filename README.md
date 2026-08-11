@@ -20,6 +20,8 @@ script, with an auto-revert timer, a battery safety floor, and a global hotkey.
   drops below a threshold (on battery only), so you don't drain it flat.
 - **Global hotkey** — toggle from anywhere; default `⌃⌥⌘S`, changeable in
   Preferences (no Accessibility permission needed).
+- **Keep Screen Active** *(opt-in)* — simulates real user input every 30s so
+  macOS never crosses the idle threshold. See below.
 - **Launch at Login** toggle.
 - **No password prompts** after a one-time setup (see below).
 
@@ -59,6 +61,28 @@ Click the menu bar icon:
   it expires. "Until I turn it off" keeps it awake with no timer.
 - **Preferences…** (`⌘,`) — set the global hotkey and the battery floor.
 - **Launch at Login** — start SleepToggle automatically.
+
+### Keep Screen Active
+
+Some Macs are MDM-managed with a configuration profile that force-enables the
+screensaver/auto-lock at a fixed idle time (e.g. 600s) and silently overrides
+any user-level `defaults`/`pmset` idle-time change — neither that nor
+`caffeinate` reliably stops it. **Keep Screen Active** is an opt-in checkbox
+item in the menu that works around this the only reliable way: it posts a
+tiny, effectively invisible synthetic mouse-moved event (net-zero position
+change) every 30 seconds, which macOS treats as genuine user activity and
+uses to reset its idle timer.
+
+- **Requires Accessibility permission.** The first time you enable it,
+  SleepToggle opens System Settings → Privacy & Security → Accessibility and
+  prompts you to grant access. Until granted, the synthetic events are
+  silently dropped and idle time keeps advancing normally; once granted, it
+  starts working immediately — no relaunch needed.
+- **It overrides your Mac's auto-lock while it's on** — including an
+  IBM-enforced screensaver policy. That's the point, but it means the Mac
+  will *not* lock or start its screensaver on idle as long as this is
+  enabled. Turn it off (uncheck the menu item) when you no longer need the
+  screen kept active.
 
 There's also a command-line equivalent (the same engine the app runs):
 

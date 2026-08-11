@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var toggleItem: NSMenuItem!
     private var untilOffItem: NSMenuItem!
     private var launchAtLoginItem: NSMenuItem!
+    private var keepScreenActiveItem: NSMenuItem!
     private var refreshTimer: Timer?
 
     private var isSleepPrevented = false
@@ -23,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let batteryMonitor = BatteryMonitor()
     private let hotkeyManager = HotkeyManager()
     private let preferencesWindow = PreferencesWindow()
+    private let jiggler = Jiggler()
 
     // MARK: - Lifecycle
 
@@ -54,6 +56,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: statusRefreshInterval, repeats: true) { [weak self] _ in
             self?.refreshStateAsync()
         }
+
+        if UserDefaults.standard.bool(forKey: "keepScreenActive") {
+            jiggler.start()
+        }
     }
 
     /// Seeds UserDefaults so `object(forKey:)`/`bool(forKey:)`/etc. return
@@ -65,7 +71,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "hotKeyCode": Int(kVK_ANSI_S),
             "hotKeyModifiers": Int(controlKey | optionKey | cmdKey),
             "batteryFloorEnabled": false,
-            "batteryFloorPercent": 20
+            "batteryFloorPercent": 20,
+            "keepScreenActive": false
         ])
     }
 
@@ -107,6 +114,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         stayAwakeItem.submenu = submenu
         menu.addItem(stayAwakeItem)
+
+        let keepScreenActive = NSMenuItem(title: "Keep Screen Active", action: #selector(toggleKeepScreenActive), keyEquivalent: "")
+        keepScreenActive.target = self
+        keepScreenActive.toolTip = "Prevents the screensaver/auto-lock by simulating activity. Requires Accessibility permission; overrides the enforced auto-lock while on."
+        keepScreenActiveItem = keepScreenActive
+        menu.addItem(keepScreenActive)
 
         menu.addItem(.separator())
 
@@ -173,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyState(disabled: isSleepPrevented)
         updateLaunchAtLoginItemState()
         updateHotkeyDisplay()
+        keepScreenActiveItem.state = UserDefaults.standard.bool(forKey: "keepScreenActive") ? .on : .off
         refreshStateAsync()
     }
 
@@ -350,6 +364,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateLaunchAtLoginItemState() {
         launchAtLoginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+    }
+
+    /// Toggles the opt-in synthetic-input "jiggler" that resets the system
+    /// idle timer, defeating an MDM-enforced screensaver/auto-lock that
+    /// `caffeinate` and `pmset` alone can't reliably suppress. Requires
+    /// Accessibility permission to actually take effect; if not yet
+    /// granted, prompts for it and still starts the jiggler so it picks up
+    /// automatically once trust is granted.
+    @objc private func toggleKeepScreenActive() {
+        let newState = !UserDefaults.standard.bool(forKey: "keepScreenActive")
+        UserDefaults.standard.set(newState, forKey: "keepScreenActive")
+
+        if newState {
+            if !Jiggler.isTrusted() {
+                Jiggler.requestTrust()
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+                showAccessibilityNeededAlert()
+            }
+            jiggler.start()
+        } else {
+            jiggler.stop()
+        }
+
+        keepScreenActiveItem.state = newState ? .on : .off
+    }
+
+    private func showAccessibilityNeededAlert() {
+        let alert = NSAlert()
+        alert.messageText = "Grant Accessibility to keep the screen active"
+        alert.informativeText = "SleepToggle needs Accessibility permission to simulate activity and reset the idle timer. It will start working automatically once you grant it in System Settings \u{2014} no need to relaunch. While Keep Screen Active is on, it overrides the Mac's auto-lock, including IBM's enforced screensaver policy, so use it deliberately."
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @objc private func quitApp() {
