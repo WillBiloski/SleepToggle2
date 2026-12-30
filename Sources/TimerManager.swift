@@ -1,44 +1,42 @@
 import Foundation
 
-/// Tracks an optional one-shot auto-revert timer and formats remaining time
-/// for display. This class only owns the clock — it does not itself talk to
-/// SleepController; the owner decides what "prevented" and "expired" mean.
+/// Tracks the optional "stay awake for" timer and formats remaining time for
+/// display. The end time lives in a small file shared with sleep-toggle.sh, so
+/// a timer set in the terminal and one set in the menu are the same timer, and
+/// it survives the app being relaunched. The owner polls `expiryDate` and
+/// decides what happens when it passes.
 final class TimerManager {
-    private(set) var expiryDate: Date?
-    private var timer: Timer?
+    private let file: URL
 
-    /// Called on the main thread when the scheduled timer fires.
-    var onExpire: (() -> Void)?
+    init(file: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".commands/.sleep-toggle-expiry")) {
+        self.file = file
+    }
 
-    /// Schedules a one-shot revert `minutes` from now, replacing any existing timer.
+    /// When the timer ends (possibly already in the past), or nil if none is set.
+    var expiryDate: Date? {
+        guard let text = try? String(contentsOf: file, encoding: .utf8),
+              let epoch = TimeInterval(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return Date(timeIntervalSince1970: epoch)
+    }
+
+    /// Sets the timer to end `minutes` from now, replacing any existing one.
     func schedule(minutes: Int) {
-        cancel()
-        let interval = TimeInterval(minutes) * 60
-        expiryDate = Date().addingTimeInterval(interval)
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
-            self?.fire()
-        }
+        let epoch = Int(Date().timeIntervalSince1970) + minutes * 60
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? "\(epoch)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
-    private func fire() {
-        expiryDate = nil
-        timer = nil
-        onExpire?()
-    }
-
-    /// Cancels any pending timer and clears the tracked expiry.
     func cancel() {
-        timer?.invalidate()
-        timer = nil
-        expiryDate = nil
+        try? FileManager.default.removeItem(at: file)
     }
 
-    var isActive: Bool { expiryDate != nil }
+    var isActive: Bool { remainingSeconds() != nil }
 
-    /// Seconds remaining, or nil if no timer is active.
+    /// Seconds remaining, or nil if no timer is running.
     func remainingSeconds() -> TimeInterval? {
-        guard let expiryDate else { return nil }
-        return max(0, expiryDate.timeIntervalSinceNow)
+        guard let remaining = expiryDate?.timeIntervalSinceNow, remaining > 0 else { return nil }
+        return remaining
     }
 
     /// Compact display text for the status bar button, e.g. "59m", "1h 3m",

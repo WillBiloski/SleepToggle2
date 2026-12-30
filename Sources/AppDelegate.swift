@@ -14,10 +14,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var untilOffItem: NSMenuItem!
     private var launchAtLoginItem: NSMenuItem!
     private var keepScreenActiveItem: NSMenuItem!
+    private var screenSaverItem: NSMenuItem!
+    private var claudeItem: NSMenuItem!
+    private var criticalBatteryItem: NSMenuItem!
+    private var notifyItem: NSMenuItem!
     private var refreshTimer: Timer?
 
     private var isSleepPrevented = false
     private var isToggling = false
+
+    /// The current stretch of staying awake; nil while sleep is allowed.
+    private var awakeSession: AwakeSession?
+    /// Claude Code sessions still working, as of the last poll; nil when
+    /// "Allow Sleep When Claude Finishes" is off.
+    private var claudeRunning: Int?
 
     private let sleepController = SleepController()
     private let timerManager = TimerManager()
@@ -25,8 +35,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hotkeyManager = HotkeyManager()
     private let preferencesWindow = PreferencesWindow()
     private let jiggler = Jiggler()
+    private let claudeMonitor = ClaudeMonitor()
+    private var claudeAlerts = ClaudeAlerts()
+    private let notifier = Notifier()
+    private let idleScreenSaver = IdleScreenSaver()
 
     // MARK: - Lifecycle
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        notifier.activate()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         registerDefaultDefaults()
@@ -41,10 +59,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         preferencesWindow.onHotkeyChanged = { [weak self] in self?.reregisterHotkey() ?? true }
 
-        timerManager.onExpire = { [weak self] in self?.handleTimerExpired() }
-
         batteryMonitor.isSleepPreventedProvider = { [weak self] in self?.isSleepPrevented ?? false }
         batteryMonitor.onFloorTripped = { [weak self] in self?.handleBatteryFloorTripped() }
+        batteryMonitor.onCriticalAndUnattended = { [weak self] in self?.sleepForCriticalBattery() }
         batteryMonitor.start()
 
         hotkeyManager.onHotKey = { [weak self] in self?.toggleSleep() }
@@ -60,6 +77,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if UserDefaults.standard.bool(forKey: "keepScreenActive") {
             jiggler.start()
         }
+        if UserDefaults.standard.bool(forKey: "notifyWhenClaudeNeedsYou") {
+            notifier.requestPermission()
+        }
     }
 
     /// Seeds UserDefaults so `object(forKey:)`/`bool(forKey:)`/etc. return
@@ -72,7 +92,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "hotKeyModifiers": Int(controlKey | optionKey | cmdKey),
             "batteryFloorEnabled": false,
             "batteryFloorPercent": 20,
-            "keepScreenActive": false
+            "keepScreenActive": false,
+            "screenSaverWhenIdle": true,
+            "screenSaverIdleSeconds": 300.0,
+            "sleepWhenClaudeDone": false,
+            "sleepAtCriticalBattery": true,
+            "notifyWhenClaudeNeedsYou": true
         ])
     }
 
@@ -115,6 +140,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stayAwakeItem.submenu = submenu
         menu.addItem(stayAwakeItem)
 
+        let claude = NSMenuItem(title: "Allow Sleep When Claude Finishes", action: #selector(toggleSleepWhenClaudeDone), keyEquivalent: "")
+        claude.target = self
+        claude.toolTip = "Stays awake while any Claude Code session is working, and for up to 30 minutes while one waits for your answer, then allows sleep. If a timer is set, waits for both."
+        claudeItem = claude
+        menu.addItem(claude)
+
+        let notify = NSMenuItem(title: "Notify When Claude Needs You", action: #selector(toggleNotifyWhenClaudeNeedsYou), keyEquivalent: "")
+        notify.target = self
+        notify.toolTip = "Shows a notification when a Claude Code session is waiting for your answer, or finishes a task of a minute or more."
+        notifyItem = notify
+        menu.addItem(notify)
+
+        let criticalBattery = NSMenuItem(title: "Sleep at \(BatteryMonitor.criticalPercent)% Battery When Idle", action: #selector(toggleSleepAtCriticalBattery), keyEquivalent: "")
+        criticalBattery.target = self
+        criticalBattery.toolTip = "On battery, puts the Mac to sleep once nobody has touched it for 5 minutes, even if Claude is still working."
+        criticalBatteryItem = criticalBattery
+        menu.addItem(criticalBattery)
+
+        menu.addItem(.separator())
+
+        let screenSaver = NSMenuItem(title: "Screen Saver When Idle", action: #selector(toggleScreenSaverWhenIdle), keyEquivalent: "")
+        screenSaver.target = self
+        screenSaver.toolTip = "While staying awake, starts the screen saver after 5 minutes without input. The Mac keeps running."
+        screenSaverItem = screenSaver
+        menu.addItem(screenSaver)
+
         let keepScreenActive = NSMenuItem(title: "Keep Screen Active", action: #selector(toggleKeepScreenActive), keyEquivalent: "")
         keepScreenActive.target = self
         keepScreenActive.toolTip = "Prevents the screensaver/auto-lock by simulating activity. Requires Accessibility permission; overrides the enforced auto-lock while on."
@@ -145,8 +196,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshStateAsync() {
         sleepController.refreshStateAsync { [weak self] disabled in
+            self?.pollClaudeAlerts()
+            self?.pollAwakeSession(disabled: disabled)
             self?.applyState(disabled: disabled)
         }
+    }
+
+    /// Runs on every status poll: starts the screen saver if the Mac is idle,
+    /// and allows sleep again once the timer and/or Claude Code are done.
+    private func pollAwakeSession(disabled: Bool) {
+        guard disabled, !isToggling else {
+            if !disabled { awakeSession = nil }
+            return
+        }
+        var session = awakeSession ?? AwakeSession()
+        updateClaudeRunning()
+        let shouldAllowSleep = session.shouldAllowSleep(
+            now: Date(), expiry: timerManager.expiryDate, claudeRunning: claudeRunning)
+        awakeSession = session
+
+        if shouldAllowSleep {
+            allowSleepAutomatically()
+        } else {
+            idleScreenSaver.check(awakeSince: session.startedAt)
+        }
+    }
+
+    private func pollClaudeAlerts() {
+        // Keep tracking while alerts are off, so turning them on doesn't
+        // report things that happened in the meantime.
+        let alerts = claudeAlerts.update(sessions: claudeMonitor.sessions(), now: Date())
+        guard UserDefaults.standard.bool(forKey: "notifyWhenClaudeNeedsYou") else { return }
+        alerts.forEach(notifier.show)
+    }
+
+    private func updateClaudeRunning() {
+        let enabled = UserDefaults.standard.bool(forKey: "sleepWhenClaudeDone")
+        claudeRunning = enabled ? claudeMonitor.runningCount() : nil
     }
 
     private func applyState(disabled: Bool) {
@@ -172,6 +258,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let seconds = timerManager.remainingSeconds() {
             return "Staying awake \u{2014} \(TimerManager.formatRemaining(seconds: seconds)) left"
         }
+        if let claudeRunning, claudeRunning > 0 {
+            return "Staying awake until Claude finishes (\(claudeRunning) running)"
+        }
         return "Staying awake"
     }
 
@@ -183,10 +272,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // kick off an async requery in case sleep was toggled from the CLI
         // since the last ~5s poll. applyState(disabled:) runs again once
         // that returns.
+        updateClaudeRunning()
         applyState(disabled: isSleepPrevented)
         updateLaunchAtLoginItemState()
         updateHotkeyDisplay()
         keepScreenActiveItem.state = UserDefaults.standard.bool(forKey: "keepScreenActive") ? .on : .off
+        screenSaverItem.state = UserDefaults.standard.bool(forKey: "screenSaverWhenIdle") ? .on : .off
+        claudeItem.state = UserDefaults.standard.bool(forKey: "sleepWhenClaudeDone") ? .on : .off
+        notifyItem.state = UserDefaults.standard.bool(forKey: "notifyWhenClaudeNeedsYou") ? .on : .off
+        criticalBatteryItem.state = UserDefaults.standard.bool(forKey: "sleepAtCriticalBattery") ? .on : .off
         refreshStateAsync()
     }
 
@@ -303,13 +397,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
-    private func handleTimerExpired() {
+    /// Clears the timer and session up front, so that if the script fails the
+    /// next poll doesn't immediately try again and stack up alerts.
+    private func allowSleepAutomatically(thenSleepNow: Bool = false) {
+        isToggling = true
+        timerManager.cancel()
+        awakeSession = nil
         sleepController.setSleepPrevented(false) { [weak self] disabled, success, stderr in
             guard let self else { return }
+            self.isToggling = false
             self.applyState(disabled: disabled)
             if !success {
                 self.sleepController.showFailureAlert(stderr: stderr)
+            } else if thenSleepNow {
+                self.sleepController.sleepNow()
             }
+        }
+    }
+
+    private func sleepForCriticalBattery() {
+        guard !isToggling else { return }
+        if isSleepPrevented {
+            allowSleepAutomatically(thenSleepNow: true)
+        } else {
+            sleepController.sleepNow()
         }
     }
 
@@ -318,6 +429,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sleepController.setSleepPrevented(false) { [weak self] disabled, _, _ in
             self?.applyState(disabled: disabled)
         }
+    }
+
+    @objc private func toggleSleepWhenClaudeDone() {
+        let defaults = UserDefaults.standard
+        defaults.set(!defaults.bool(forKey: "sleepWhenClaudeDone"), forKey: "sleepWhenClaudeDone")
+    }
+
+    @objc private func toggleNotifyWhenClaudeNeedsYou() {
+        let newState = !UserDefaults.standard.bool(forKey: "notifyWhenClaudeNeedsYou")
+        UserDefaults.standard.set(newState, forKey: "notifyWhenClaudeNeedsYou")
+        guard newState else { return }
+        notifier.requestPermission(whenDenied: {
+            // macOS only asks once; after a "Don't Allow" it has to be changed here.
+            if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
+        })
+    }
+
+    @objc private func toggleSleepAtCriticalBattery() {
+        let defaults = UserDefaults.standard
+        defaults.set(!defaults.bool(forKey: "sleepAtCriticalBattery"), forKey: "sleepAtCriticalBattery")
+    }
+
+    @objc private func toggleScreenSaverWhenIdle() {
+        let defaults = UserDefaults.standard
+        defaults.set(!defaults.bool(forKey: "screenSaverWhenIdle"), forKey: "screenSaverWhenIdle")
     }
 
     @objc private func openPreferences() {

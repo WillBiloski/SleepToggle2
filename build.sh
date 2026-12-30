@@ -32,5 +32,10 @@ trap 'rm -rf "$ICON_WORKDIR"' EXIT
 swift Resources/make-icon.swift "$ICON_WORKDIR"
 iconutil -c icns "$ICON_WORKDIR/AppIcon.iconset" -o "$CONTENTS/Resources/AppIcon.icns"
 
+# Ad-hoc signature over the whole bundle: without it macOS doesn't tie the app
+# to its Info.plist, and refuses to let it show notifications.
+echo "Signing..."
+codesign --force --sign - "$APP_BUNDLE"
+
 echo
 echo "Build succeeded: $SCRIPT_DIR/$APP_BUNDLE"

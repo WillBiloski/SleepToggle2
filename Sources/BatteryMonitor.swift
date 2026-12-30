@@ -10,6 +10,14 @@ struct BatteryStatus {
 /// callback when the battery floor conditions are met. Never acts while
 /// charging/plugged in.
 final class BatteryMonitor {
+    /// At or below this, an unattended Mac on battery is put to sleep.
+    static let criticalPercent = 5
+    /// Start noting real input a little earlier, so that by the time the
+    /// battery is critical we already know whether anyone is there.
+    static let watchInputPercent = 10
+    static let criticalIdleLimit: TimeInterval = 5 * 60
+
+    private let hardwareInput = HardwareInput()
     private var timer: Timer?
     private let pollInterval: TimeInterval = 30.0
 
@@ -19,6 +27,10 @@ final class BatteryMonitor {
     /// re-allowed. The notification (best-effort) is already posted by the
     /// time this fires; the caller is responsible for the actual revert.
     var onFloorTripped: (() -> Void)?
+    /// Called on the main thread when the battery is critical and nobody is
+    /// using the Mac, so it should be put to sleep now. Repeats on every poll
+    /// for as long as that stays true.
+    var onCriticalAndUnattended: (() -> Void)?
 
     func start() {
         poll()
@@ -42,6 +54,10 @@ final class BatteryMonitor {
     }
 
     private func evaluate(_ status: BatteryStatus) {
+        if isCriticalAndUnattended(status) {
+            onCriticalAndUnattended?()
+            return
+        }
         guard UserDefaults.standard.bool(forKey: "batteryFloorEnabled") else { return }
         guard status.isDischarging else { return } // never act while charging
         guard isSleepPreventedProvider?() == true else { return }
@@ -52,6 +68,22 @@ final class BatteryMonitor {
         // Auto-revert must happen even if the notification above failed —
         // postNotification is fire-and-forget and never blocks this call.
         onFloorTripped?()
+    }
+
+    /// Applies whether or not sleep is currently prevented: Claude Code holds
+    /// its own wake lock while it works, which would run the battery flat too.
+    private func isCriticalAndUnattended(_ status: BatteryStatus) -> Bool {
+        guard UserDefaults.standard.bool(forKey: "sleepAtCriticalBattery"),
+              status.isDischarging, status.percent <= BatteryMonitor.watchInputPercent else {
+            hardwareInput.stop()
+            return false
+        }
+        hardwareInput.start()
+        return BatteryMonitor.shouldSleep(status, idle: hardwareInput.secondsSinceLastInput())
+    }
+
+    static func shouldSleep(_ status: BatteryStatus, idle: TimeInterval) -> Bool {
+        status.isDischarging && status.percent <= criticalPercent && idle >= criticalIdleLimit
     }
 
     /// Best-effort local notification via osascript. An unsigned local app

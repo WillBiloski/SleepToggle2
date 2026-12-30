@@ -124,6 +124,18 @@ final class SleepController {
         }
     }
 
+    /// Puts the Mac to sleep immediately, regardless of other apps' idle-sleep
+    /// locks. Has no effect while sleep is prevented. Needs no elevated rights.
+    func sleepNow() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        process.arguments = ["sleepnow"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+    }
+
     // MARK: - Failure UI
 
     /// Shows a brief alert when the bundled script fails (e.g. the NOPASSWD
